@@ -1,0 +1,418 @@
+// Prisma schema for Jamii Products
+// Docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Users (mirrored from Clerk via webhook) ────────────────────────────────
+
+enum Role {
+  USER
+  ADMIN
+}
+
+model User {
+  id        String   @id // Clerk userId
+  email     String   @unique
+  name      String?
+  phone     String?
+  role      Role     @default(USER)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  carts       Cart[]
+  orders      Order[]
+  enrollments Enrollment[]
+  reviews     Review[]
+  blogPosts   BlogPost[]
+  adminConfigAudits AdminConfigAudit[] @relation("AdminConfigAuditActor")
+}
+
+// ─── Shop ───────────────────────────────────────────────────────────────────
+
+model Category {
+  id       String     @id @default(cuid())
+  slug     String     @unique
+  name     String
+  imageKey String? // R2 key for circular category thumbnail
+  sortOrder Int       @default(0)
+  parentId String?
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+
+  @@index([parentId])
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  description String   @db.Text
+  priceKES    Int // stored in cents to avoid float issues
+  stock       Int      @default(0)
+  brand       String?
+  images      String[] // R2 keys
+  attributes  Json     @default("{}")
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id])
+
+  cartItems  CartItem[]
+  orderItems OrderItem[]
+  reviews    Review[]
+
+  @@index([categoryId])
+  @@index([isActive])
+}
+
+model Cart {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionId String?  @unique // guest carts
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items CartItem[]
+
+  @@index([userId])
+}
+
+model CartItem {
+  id        String @id @default(cuid())
+  cartId    String
+  cart      Cart   @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+  qty       Int    @default(1)
+
+  @@unique([cartId, productId])
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+enum OrderKind {
+  SHOP
+  COURSE
+}
+
+enum PaymentProvider {
+  MPESA
+  PESAPAL
+}
+
+enum PaymentMethodType {
+  MOBILE_MONEY
+  CARD
+}
+
+enum PaymentConfigMode {
+  SANDBOX
+  LIVE
+}
+
+enum PaymentStatus {
+  INITIATED
+  PENDING
+  REDIRECT_REQUIRED
+  SUCCESS
+  FAILED
+  CANCELLED
+  TIMEOUT
+  REFUNDED
+}
+
+model Order {
+  id              String      @id @default(cuid())
+  number          String      @unique // human-friendly e.g. JP-000123
+  userId          String
+  user            User        @relation(fields: [userId], references: [id])
+  kind            OrderKind   @default(SHOP)
+  status          OrderStatus @default(PENDING)
+  totalKES        Int
+  shippingAddress Json? // null for COURSE orders
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  items       OrderItem[]
+  invoice     Invoice?
+  mpesa       MpesaTransaction[]
+  enrollments Enrollment[]
+  payments    Payment[]
+
+  @@index([userId])
+  @@index([status])
+}
+
+model OrderItem {
+  id              String   @id @default(cuid())
+  orderId         String
+  order           Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId       String?
+  product         Product? @relation(fields: [productId], references: [id])
+  courseId        String?
+  course          Course?  @relation(fields: [courseId], references: [id])
+  titleAtPurchase String
+  priceAtPurchase Int
+  qty             Int      @default(1)
+
+  @@index([orderId])
+}
+
+model Invoice {
+  id       String   @id @default(cuid())
+  orderId  String   @unique
+  order    Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  number   String   @unique
+  pdfR2Key String
+  issuedAt DateTime @default(now())
+}
+
+enum MpesaStatus {
+  INITIATED
+  SUCCESS
+  FAILED
+  TIMEOUT
+}
+
+model MpesaTransaction {
+  id                String      @id @default(cuid())
+  orderId           String
+  order             Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  checkoutRequestId String      @unique
+  merchantRequestId String
+  phone             String
+  amount            Int
+  resultCode        Int?
+  mpesaReceipt      String?
+  rawCallback       Json?
+  status            MpesaStatus @default(INITIATED)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  @@index([orderId])
+  @@index([status])
+}
+
+model PaymentMethodConfig {
+  id               String            @id @default(cuid())
+  code             String            @unique
+  provider         PaymentProvider
+  methodType       PaymentMethodType
+  displayName      String
+  instructions     String?
+  isEnabled        Boolean           @default(false)
+  sortOrder        Int               @default(0)
+  mode             PaymentConfigMode @default(SANDBOX)
+  configCiphertext String?           @db.Text
+  configMeta       Json              @default("{}")
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  payments Payment[]
+}
+
+model Payment {
+  id                     String             @id @default(cuid())
+  orderId                String
+  order                  Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  paymentMethodConfigId  String?
+  paymentMethodConfig    PaymentMethodConfig? @relation(fields: [paymentMethodConfigId], references: [id], onDelete: SetNull)
+  provider               PaymentProvider
+  methodType             PaymentMethodType
+  status                 PaymentStatus      @default(INITIATED)
+  amountKES              Int
+  currency               String             @default("KES")
+  displayName            String
+  payerName              String?
+  payerEmail             String?
+  payerPhone             String?
+  merchantReference      String?
+  gatewayRequestId       String?
+  gatewayTrackingId      String?
+  gatewayReceipt         String?
+  redirectUrl            String?
+  failureReason          String?
+  providerPayload        Json?
+  providerResponse       Json?
+  createdAt              DateTime           @default(now())
+  updatedAt              DateTime           @updatedAt
+
+  events PaymentEvent[]
+
+  @@index([orderId])
+  @@index([paymentMethodConfigId])
+  @@index([provider, status])
+  @@unique([provider, gatewayTrackingId])
+}
+
+model PaymentEvent {
+  id        String        @id @default(cuid())
+  paymentId String
+  payment   Payment       @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  status    PaymentStatus?
+  eventType String
+  message   String?
+  payload   Json?
+  createdAt DateTime      @default(now())
+
+  @@index([paymentId, createdAt])
+}
+
+model AdminConfigAudit {
+  id          String   @id @default(cuid())
+  actorUserId String?
+  actorUser   User?    @relation("AdminConfigAuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+  entityType  String
+  entityId    String?
+  action      String
+  summary     String?
+  payload     Json?
+  createdAt   DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([actorUserId, createdAt])
+}
+
+// ─── Courses ────────────────────────────────────────────────────────────────
+
+model Course {
+  id            String   @id @default(cuid())
+  slug          String   @unique
+  title         String
+  description   String   @db.Text
+  priceKES      Int
+  thumbnailKey  String?
+  isPublished   Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  modules     Module[]
+  enrollments Enrollment[]
+  orderItems  OrderItem[]
+
+  @@index([isPublished])
+}
+
+model Module {
+  id       String   @id @default(cuid())
+  courseId String
+  course   Course   @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  title    String
+  order    Int
+  lessons  Lesson[]
+
+  @@index([courseId])
+}
+
+enum LessonStatus {
+  PROCESSING
+  READY
+  FAILED
+}
+
+model Lesson {
+  id            String       @id @default(cuid())
+  moduleId      String
+  module        Module       @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  title         String
+  order         Int
+  hlsMasterKey  String? // R2 key to master.m3u8
+  durationSec   Int?
+  isPreview     Boolean      @default(false)
+  status        LessonStatus @default(PROCESSING)
+
+  progress LessonProgress[]
+
+  @@index([moduleId])
+}
+
+model Enrollment {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id])
+  courseId    String
+  course      Course   @relation(fields: [courseId], references: [id])
+  orderId     String?
+  order       Order?   @relation(fields: [orderId], references: [id])
+  purchasedAt DateTime @default(now())
+
+  progress LessonProgress[]
+
+  @@unique([userId, courseId])
+  @@index([userId])
+}
+
+model LessonProgress {
+  id           String   @id @default(cuid())
+  enrollmentId String
+  enrollment   Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  lessonId     String
+  lesson       Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  positionSec  Int      @default(0)
+  completed    Boolean  @default(false)
+  updatedAt    DateTime @updatedAt
+
+  @@unique([enrollmentId, lessonId])
+}
+
+// ─── Blog & reviews ─────────────────────────────────────────────────────────
+
+model BlogPost {
+  id          String    @id @default(cuid())
+  slug        String    @unique
+  title       String
+  excerpt     String
+  bodyMdx     String    @db.Text
+  coverKey    String?
+  tags        String[]
+  authorId    String
+  author      User      @relation(fields: [authorId], references: [id])
+  isPublished Boolean   @default(false)
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([isPublished, publishedAt])
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  rating    Int // 1-5
+  body      String
+  createdAt DateTime @default(now())
+
+  @@index([productId])
+}
+
+model Testimonial {
+  id        String   @id @default(cuid())
+  name      String
+  role      String?
+  body      String
+  avatarKey String?
+  isActive  Boolean  @default(true)
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+}
